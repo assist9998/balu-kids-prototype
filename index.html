@@ -259,7 +259,17 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
         headers: Object.assign({}, opts && opts.headers, token ? { Authorization: 'Bearer ' + token } : {}),
       });
     }
+    // Without a timeout a request on a bad connection can hang for minutes,
+    // leaving the UI waiting (login button stuck on "…", no feedback at all).
+    // Abort after 20s so every caller's own error path actually runs.
+    let timer = null;
+    if (isApiCall && !(opts && opts.signal) && typeof AbortController !== 'undefined') {
+      const ctrl = new AbortController();
+      timer = setTimeout(() => ctrl.abort(), 20000);
+      opts = Object.assign({}, opts, { signal: ctrl.signal });
+    }
     return _origFetch(url, opts).then((res) => {
+      clearTimeout(timer);
       // Only a *previously valid* session going stale (backend restarted,
       // token expired) should force a re-login. Some data loads fire before
       // any login (e.g. the home screen's initial fetch attempt) and 401
@@ -270,6 +280,15 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
         window.location.reload();
       }
       return res;
+    }, (err) => {
+      clearTimeout(timer);
+      if (err && err.name === 'AbortError') {
+        const te = new Error('Нет связи (таймаут) / No connection (timeout)');
+        te.name = 'TimeoutError';
+        te.transient = true;
+        throw te;
+      }
+      throw err;
     });
   };
 })();
@@ -337,7 +356,11 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ date, statuses }),
     });
-    if (!res.ok) throw new Error(`POST /attendance failed: ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`POST /attendance failed: ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
   };
 
   // Whether each mealsIncluded kid ate on a given day — a day-by-day mark
@@ -451,7 +474,10 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password }),
     });
-    if (!res.ok) return null;
+    if (res.status === 401) return null;  // wrong password
+    // Anything else (502/503 while the server is swamped, 5xx) is a
+    // connection problem, not a wrong password — let the caller say so.
+    if (!res.ok) { const err = new Error(`POST /auth/login failed: ${res.status}`); err.transient = true; throw err; }
     return await res.json();  // {role, name?}
   };
 
@@ -769,6 +795,7 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
   // preserved within the same one (queued in the order they happened).
   window.flushPendingWrites = async function () {
     for (const entry of _loadPendingWrites()) {
+      if (entry.kind === 'saveAttendance') continue;   // ordered queue below
       const fn = _durableWriters[entry.kind];
       if (!fn) { _savePendingWrites(_loadPendingWrites().filter(e => e.id !== entry.id)); continue; }
       try {
@@ -776,9 +803,84 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
         _savePendingWrites(_loadPendingWrites().filter(e => e.id !== entry.id));
       } catch { /* still unreachable — stays queued, try again next launch */ }
     }
+    await _flushAttendance();
   };
 
-  window.saveAttendance         = makeDurable('saveAttendance', window.saveAttendance);
+  // ── Ordered attendance queue ──────────────────────────────────────────
+  // Attendance is the write teachers cannot afford to lose. Same durable
+  // queue as above, plus: (1) writes are sent strictly in the order they
+  // were made, so an older queued tap can never land after a newer one;
+  // (2) a connection problem (no network, timeout, 401, 5xx) leaves the
+  // mark in place and queued instead of rolling it back — only a definite
+  // rejection by the server throws; (3) the queue is retried when the
+  // network comes back, when the app returns to the foreground, and every
+  // 15s; (4) 'bk-queue' events drive the "Не сохранено: N" banner.
+  const ATT_KIND = 'saveAttendance';
+  const _attBase = window.saveAttendance;
+  _durableWriters[ATT_KIND] = _attBase;
+  const _attResults = new Map();
+  let _attFlushing = null;
+  let _attStalled = false;
+  function _attEntries() { return _loadPendingWrites().filter(e => e.kind === ATT_KIND); }
+  function _dropPending(id) { _savePendingWrites(_loadPendingWrites().filter(e => e.id !== id)); }
+  function _isTransient(e) {
+    if (!e) return true;
+    if (e.transient || e.name === 'TypeError' || e.name === 'AbortError') return true;
+    const st = e.status;
+    return st === 401 || st === 408 || st === 429 || (st >= 500 && st <= 599);
+  }
+  function _notifyQueue() {
+    try { window.dispatchEvent(new CustomEvent('bk-queue', { detail: { count: _attEntries().length } })); } catch {}
+  }
+  function _flushAttendance() {
+    if (_attFlushing) return _attFlushing;
+    _attFlushing = (async () => {
+      _attStalled = false;
+      for (const entry of _attEntries()) {
+        try {
+          await _attBase(...entry.args);
+          _dropPending(entry.id);
+          _attResults.set(entry.id, null);
+        } catch (e) {
+          if (_isTransient(e)) { _attStalled = true; break; }   // keep order: stop here, retry later
+          _dropPending(entry.id);                                // server said no — retrying cannot help
+          _attResults.set(entry.id, e);
+        }
+        _notifyQueue();
+      }
+    })().finally(() => { _attFlushing = null; _notifyQueue(); });
+    return _attFlushing;
+  }
+  window.saveAttendance = async function (...args) {
+    const entry = { id: `${Date.now()}-${Math.random()}`, kind: ATT_KIND, args };
+    _savePendingWrites([..._loadPendingWrites(), entry]);
+    _notifyQueue();
+    // A flush already running may have started before this entry existed,
+    // so loop until it has been handled or the queue stalls on the network.
+    for (let i = 0; i < 3; i++) {
+      await _flushAttendance();
+      if (!_loadPendingWrites().some(e => e.id === entry.id) || _attStalled) break;
+    }
+    const failure = _attResults.get(entry.id);
+    _attResults.delete(entry.id);
+    if (failure) throw failure;
+  };
+  window.flushPendingAttendance = () => _flushAttendance();
+  window.pendingAttendanceCount = () => _attEntries().length;
+  // Marks still waiting to be sent for one date — overlaid on whatever the
+  // server returns so a refresh never wipes what the teacher just entered.
+  window.pendingAttendanceFor = (date) => {
+    const m = {};
+    for (const e of _attEntries()) if (e.args[0] === date) Object.assign(m, e.args[1]);
+    return m;
+  };
+  window.addEventListener('online', () => { _flushAttendance(); });
+  window.addEventListener('focus', () => { if (_attEntries().length) _flushAttendance(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && _attEntries().length) _flushAttendance();
+  });
+  setInterval(() => { if (_attEntries().length) _flushAttendance(); }, 15000);
+
   window.saveClubAttendance     = makeDurable('saveClubAttendance', window.saveClubAttendance);
   window.saveStaffAttendance    = makeDurable('saveStaffAttendance', window.saveStaffAttendance);
   window.setStaffDay            = makeDurable('setStaffDay', window.setStaffDay);
@@ -3884,8 +3986,8 @@ function AttendanceScreen({ statuses, actions, go, selDate, setSelDate, calOpen,
     if (isToday) return;
     setLoading(true); setAllMarked(false);
     withRetry(() => window.loadAttendance(selDate))
-      .then(data => setLocal(makeLocal(data)))
-      .catch(()  => setLocal(makeLocal({})))
+      .then(data => setLocal(makeLocal({ ...data, ...window.pendingAttendanceFor(selDate) })))
+      .catch(()  => setLocal(makeLocal(window.pendingAttendanceFor(selDate))))
       .finally(() => setLoading(false));
   }, [selDate]);
 
@@ -7653,6 +7755,7 @@ function persistRole(role, name = null, token = null) {
 function LoginGate({ onLogin }) {
   const [password, setPassword] = React.useState('');
   const [error, setError] = React.useState(false);
+  const [netErr, setNetErr] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
 
   async function submit(e) {
@@ -7660,10 +7763,16 @@ function LoginGate({ onLogin }) {
     if (!password.trim()) return;
     setLoading(true);
     setError(false);
-    const data = await window.login(password.trim());
-    setLoading(false);
-    if (data) onLogin(data);
-    else setError(true);
+    setNetErr(false);
+    try {
+      const data = await window.login(password.trim());
+      if (data) onLogin(data);
+      else setError(true);
+    } catch {
+      setNetErr(true);   // timeout / no network / 5xx — not a wrong password
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -7676,12 +7785,13 @@ function LoginGate({ onLogin }) {
       <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, width: '100%', maxWidth: 280 }}>
         <input
           type="password" inputMode="numeric" autoFocus value={password}
-          onChange={e => { setPassword(e.target.value); setError(false); }}
+          onChange={e => { setPassword(e.target.value); setError(false); setNetErr(false); }}
           placeholder={L('Пароль', 'Password')}
           style={{ width: '100%', textAlign: 'center', fontSize: 22, letterSpacing: '0.1em', fontFamily: 'inherit',
             padding: '14px 16px', borderRadius: 16, border: error ? '2px solid var(--no)' : '2px solid transparent',
             background: '#FBF7F2', color: 'var(--ink)', outline: 'none' }} />
         {error && <div style={{ fontSize: 13, color: 'var(--no)', fontWeight: 600 }}>{L('Неверный пароль', 'Wrong password')}</div>}
+        {netErr && <div style={{ fontSize: 13, color: 'var(--no)', fontWeight: 600, textAlign: 'center' }}>{L('Нет связи с сервером. Попробуйте ещё раз', 'No connection to the server. Try again')}</div>}
         <button type="submit" disabled={loading || !password.trim()} className="bk-press" style={{
           width: '100%', border: 'none', cursor: 'pointer', fontFamily: 'var(--font-display)',
           background: '#B07848', color: '#fff', fontSize: 16, fontWeight: 800,
@@ -7713,6 +7823,12 @@ function App() {
   const [attSelDate, setAttSelDate] = React.useState(todayStr);
   const [attCalOpen, setAttCalOpen] = React.useState(false);
   const [toast, setToast] = React.useState(null);
+  const [queued, setQueued] = React.useState(() => (window.pendingAttendanceCount ? window.pendingAttendanceCount() : 0));
+  React.useEffect(() => {
+    const h = (e) => setQueued(e.detail.count);
+    window.addEventListener('bk-queue', h);
+    return () => window.removeEventListener('bk-queue', h);
+  }, []);
   const [role, setRole] = React.useState(() => loadStoredRole()?.role ?? null);
   const [teacherName, setTeacherName] = React.useState(() => loadStoredRole()?.name ?? null);
 
@@ -7742,6 +7858,7 @@ function App() {
       .then(() => window.loadAttendance(todayStr()).catch(() => loadStoredAttendance() || {}))
       .then(remote => {
         const m = {}; activeKids().forEach(k => m[k.id] = remote[k.id] || 'absent');
+        Object.assign(m, window.pendingAttendanceFor(todayStr()));   // unsent marks win over server data
         setStatuses(m);
         setChildrenReady(true);
       })
@@ -8186,6 +8303,21 @@ function App() {
 
       {/* ── unpaid-today alert (director/manager only) ── */}
       {childrenReady && <UnpaidTodayAlert statuses={statuses} />}
+
+      {/* ── unsent attendance marks ── */}
+      {queued > 0 && (
+        <div style={{ position: 'absolute', bottom: 104, left: '50%', transform: 'translateX(-50%)', zIndex: 39,
+          background: 'var(--no)', color: '#fff', padding: '8px 8px 8px 18px', borderRadius: 999, fontWeight: 800,
+          fontSize: 13, whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 10,
+          boxShadow: '0 4px 16px -4px rgba(0,0,0,0.35)' }}>
+          <span>{L('Не сохранено: ', 'Not saved: ') + queued}</span>
+          <button onClick={() => { window.flushPendingAttendance().catch(() => {}); }} className="bk-press"
+            style={{ border: 'none', cursor: 'pointer', background: 'rgba(255,255,255,0.25)', color: '#fff',
+              fontWeight: 800, fontSize: 13, fontFamily: 'inherit', padding: '6px 14px', borderRadius: 999 }}>
+            {L('Повторить', 'Retry')}
+          </button>
+        </div>
+      )}
 
       {/* ── toast ── */}
       {toast && (
