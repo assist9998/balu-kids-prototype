@@ -289,7 +289,7 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
       // any login (e.g. the home screen's initial fetch attempt) and 401
       // there is normal/expected — reloading on those would loop forever,
       // tearing the page down before the user can even submit the login form.
-      if (isApiCall && !isLogin && token && res.status === 401) {
+      if (isApiCall && !isLogin && token && res.status === 401 && !url.slice(window.API_BASE.length).startsWith('/client-report')) {
         try { localStorage.removeItem('balu_role'); } catch {}
         window.location.reload();
       }
