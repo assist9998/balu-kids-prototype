@@ -307,6 +307,7 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     const attempt = (base, ms) => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), ms);
+      const t0 = Date.now();
       return _origFetch(base + path, Object.assign({}, opts, { signal: ctrl.signal })).then(
         (res) => { clearTimeout(timer); return res; },
         (err) => {
@@ -316,7 +317,10 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
             : 'Нет связи / No connection');
           e.name = err && err.name === 'AbortError' ? 'TimeoutError' : ((err && err.name) || 'TypeError');
           e.transient = true;
-          e.diag = (err && err.name === 'AbortError') ? 'timeout' : String((err && err.message) || 'network error').slice(0, 40);
+          // Time to failure is a clue: an instant refusal (< ~150 ms) points to a block or
+          // DNS problem, a long wait points to packets vanishing or a hung server.
+          e.ms = Date.now() - t0;
+          e.diag = ((err && err.name === 'AbortError') ? 'timeout' : String((err && err.message) || 'network error').slice(0, 40)) + ' ' + e.ms + 'ms';
           e.host = base === window.API_BACKUP ? 'backup' : 'main';
           throw e;
         });
@@ -368,6 +372,17 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     } catch {} finally { flushing = false; }
   }
   window.__bkFlushReports = flush;
+  // Explicit report from the "check connection" button: always recorded.
+  window.__bkReport = function (kind, diag, verdict) {
+    try {
+      const rec = {
+        t: new Date().toISOString(), who: who(), kind: kind || 'diag', method: '', path: '',
+        diag: String(diag || '').slice(0, 190), net: netInfo(), ua: String(navigator.userAgent || '').slice(0, 160),
+        backup: Date.now() < (Number(localStorage.getItem('balu_api_backup_until')) || 0), verdict: verdict || '',
+      };
+      save(load().concat([rec]).slice(-MAX)); return flush();
+    } catch { return Promise.resolve(); }
+  };
   window.__bkNetFail = function (err, path, method, kind) {
     try {
       const diag = (err && err.diag) || String((err && err.message) || '').slice(0, 80);
@@ -7882,6 +7897,50 @@ async function diagnoseNet(err) {
 
 window.diagnoseNet = diagnoseNet;
 
+// "Check connection": probes every path separately so we (and the user) see which
+// one is blocked. no-cors: any HTTP answer, even 401, proves the path is open;
+// only a network failure rejects. A signal is passed so the API fetch wrapper
+// (with its automatic backup retry) is bypassed and each address is tested alone.
+async function runConnectionCheck() {
+  const probes = [
+    ['main',   L('Основной адрес сервера', 'Main server address'), window.API_BASE + '/ping'],
+    ['backup', L('Запасной адрес сервера', 'Backup server address'), window.API_BACKUP + '/ping'],
+    ['web',    L('Интернет (внешний сайт)', 'Internet (outside site)'), 'https://www.gstatic.com/generate_204'],
+    ['pages',  L('Страница приложения', 'App page'), 'https://assist9998.github.io/'],
+  ];
+  const rows = await Promise.all(probes.map(async ([id, label, url]) => {
+    const t0 = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      await fetch(url, { mode: 'no-cors', cache: 'no-store', signal: ctrl.signal });
+      return { id, label, ok: true, ms: Date.now() - t0 };
+    } catch (e) {
+      return { id, label, ok: false, ms: Date.now() - t0, why: e && e.name === 'AbortError' ? 'timeout' : 'failed' };
+    } finally { clearTimeout(timer); }
+  }));
+  const by = Object.fromEntries(rows.map(r => [r.id, r]));
+  let kind, text;
+  if (!by.web.ok && !by.pages.ok) {
+    kind = 'offline';
+    text = L('Нет интернета. Проверьте Wi-Fi или мобильные данные.', 'No internet. Check your Wi-Fi or mobile data.');
+  } else if (by.main.ok) {
+    kind = 'ok';
+    text = L('Сервер доступен. Попробуйте войти ещё раз.', 'The server is reachable. Try logging in again.');
+  } else if (by.backup.ok) {
+    kind = 'main-blocked';
+    text = L('Основной адрес у вас не открывается, запасной работает. Приложение само пойдёт через запасной, пробуйте войти.',
+             'The main address does not open for you, the backup works. The app will use the backup, try logging in.');
+  } else {
+    kind = 'unreachable';
+    text = L('Интернет есть, но до сервера не достучаться. Отключите VPN и Private DNS или попробуйте другую сеть.',
+             'Your internet works, but the server cannot be reached. Turn off VPN and Private DNS or try another network.');
+  }
+  const diag = rows.map(r => r.id + ':' + (r.ok ? 'ok ' : (r.why || 'fail') + ' ') + r.ms + 'ms').join(' | ');
+  try { window.__bkReport && window.__bkReport('diag', diag, kind); } catch {}
+  return { rows, kind, text, diag };
+}
+
 const NET_MSG = {
   offline:     ['Нет интернета. Проверьте Wi-Fi или мобильные данные и попробуйте ещё раз',
                 'No internet. Check your Wi-Fi or mobile data and try again'],
@@ -7911,6 +7970,11 @@ function LoginGate({ onLogin }) {
   const [netErr, setNetErr] = React.useState(false);
   const [netDiag, setNetDiag] = React.useState('');
   const [netKind, setNetKind] = React.useState('unreachable');
+  const [check, setCheck] = React.useState(null);   // null | 'running' | result
+  async function doCheck() {
+    setCheck('running');
+    try { setCheck(await runConnectionCheck()); } catch { setCheck(null); }
+  }
   const [loading, setLoading] = React.useState(false);
 
   async function submit(e) {
@@ -7958,6 +8022,26 @@ function LoginGate({ onLogin }) {
           boxShadow: '0 10px 24px -8px #B07848' }}>
           {loading ? '…' : L('Войти', 'Log in')}
         </button>
+        <button type="button" onClick={doCheck} disabled={check === 'running'} className="bk-press" style={{
+          border: 'none', background: 'transparent', cursor: 'pointer', fontFamily: 'inherit',
+          color: 'var(--ink-faint)', fontSize: 13, fontWeight: 700, padding: 6, textDecoration: 'underline' }}>
+          {check === 'running' ? L('Проверяем…', 'Checking…') : L('Проверить связь', 'Check connection')}
+        </button>
+        {check && check !== 'running' && (
+          <div style={{ width: '100%', fontSize: 12, color: 'var(--ink)', background: 'var(--surface, #fff)', borderRadius: 14,
+            padding: 12, boxShadow: '0 2px 10px -4px rgba(0,0,0,0.2)' }}>
+            {check.rows.map(r => (
+              <div key={r.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '2px 0' }}>
+                <span>{r.label}</span>
+                <span style={{ fontWeight: 800, color: r.ok ? 'var(--ok, #3a8f5c)' : 'var(--no)' }}>
+                  {r.ok ? '✓ ' + r.ms + ' ' + L('мс', 'ms') : '✗ ' + (r.why === 'timeout' ? L('нет ответа', 'no answer') : L('недоступно', 'unreachable'))}
+                </span>
+              </div>
+            ))}
+            <div style={{ marginTop: 8, fontWeight: 700, color: check.kind === 'ok' ? 'var(--ok, #3a8f5c)' : 'var(--no)' }}>{check.text}</div>
+            <div style={{ marginTop: 4, opacity: 0.6 }}>{L('Результат сохранён и будет отправлен разработчику, когда появится связь', 'The result is saved and will be sent to the developer once there is a connection')}</div>
+          </div>
+        )}
       </form>
     </div>
   );
