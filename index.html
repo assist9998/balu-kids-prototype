@@ -250,6 +250,12 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     try { return (JSON.parse(localStorage.getItem('balu_role') || 'null') || {}).token || null; }
     catch { return null; }
   }
+  window.API_BACKUP = 'https://balu-api.gorizont-school.workers.dev';
+  const BACKUP_KEY = 'balu_api_backup_until';
+  function backupUntil() { try { return Number(localStorage.getItem(BACKUP_KEY)) || 0; } catch { return 0; } }
+  function setBackup(on) {
+    try { if (on) localStorage.setItem(BACKUP_KEY, String(Date.now() + 30 * 60 * 1000)); else localStorage.removeItem(BACKUP_KEY); } catch {}
+  }
   window.fetch = function (url, opts) {
     const isApiCall = typeof url === 'string' && url.startsWith(window.API_BASE);
     const isLogin = isApiCall && url.endsWith('/auth/login');
@@ -262,14 +268,16 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     // Without a timeout a request on a bad connection can hang for minutes,
     // leaving the UI waiting (login button stuck on "…", no feedback at all).
     // Abort after 20s so every caller's own error path actually runs.
-    let timer = null;
-    if (isApiCall && !(opts && opts.signal) && typeof AbortController !== 'undefined') {
-      const ctrl = new AbortController();
-      timer = setTimeout(() => ctrl.abort(), 20000);
-      opts = Object.assign({}, opts, { signal: ctrl.signal });
-    }
-    return _origFetch(url, opts).then((res) => {
-      clearTimeout(timer);
+    //
+    // Backup address: some staff phones/networks cannot reach the main
+    // sslip.io host (DNS filter, bad route). When the main address does not
+    // answer (network error or timeout, never a server error) the same
+    // request is retried through the Cloudflare Worker that forwards to the
+    // same server, and for the next 30 min requests go there first. Only
+    // requests that are safe to repeat are retried (GET, login, attendance
+    // upsert); other writes just switch the address for the next request,
+    // so a write that did reach the server is never sent twice.
+    const finish = (res) => {
       // Only a *previously valid* session going stale (backend restarted,
       // token expired) should force a re-login. Some data loads fire before
       // any login (e.g. the home screen's initial fetch attempt) and 401
@@ -280,15 +288,38 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
         window.location.reload();
       }
       return res;
-    }, (err) => {
-      clearTimeout(timer);
-      if (err && err.name === 'AbortError') {
-        const te = new Error('Нет связи (таймаут) / No connection (timeout)');
-        te.name = 'TimeoutError';
-        te.transient = true;
-        throw te;
-      }
-      throw err;
+    };
+    if (!isApiCall || (opts && opts.signal) || typeof AbortController === 'undefined') {
+      return _origFetch(url, opts).then(finish);
+    }
+    const path = url.slice(window.API_BASE.length);
+    const method = ((opts && opts.method) || 'GET').toUpperCase();
+    const safeRepeat = method === 'GET' || isLogin || (method === 'POST' && /^\/attendance(\?|$)/.test(path));
+    const onBackup = Date.now() < backupUntil();
+    const first = onBackup ? window.API_BACKUP : window.API_BASE;
+    const second = onBackup ? window.API_BASE : window.API_BACKUP;
+    const attempt = (base, ms) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), ms);
+      return _origFetch(base + path, Object.assign({}, opts, { signal: ctrl.signal })).then(
+        (res) => { clearTimeout(timer); return res; },
+        (err) => {
+          clearTimeout(timer);
+          const e = new Error(err && err.name === 'AbortError'
+            ? 'Нет связи (таймаут) / No connection (timeout)'
+            : 'Нет связи / No connection');
+          e.name = err && err.name === 'AbortError' ? 'TimeoutError' : ((err && err.name) || 'TypeError');
+          e.transient = true;
+          e.diag = (err && err.name === 'AbortError') ? 'timeout' : String((err && err.message) || 'network error').slice(0, 40);
+          e.host = base === window.API_BACKUP ? 'backup' : 'main';
+          throw e;
+        });
+    };
+    return attempt(first, safeRepeat && !onBackup ? 8000 : 20000).then(finish, (err1) => {
+      setBackup(first === window.API_BASE);
+      if (!safeRepeat) throw err1;
+      return attempt(second, 20000).then((res) => { setBackup(second === window.API_BACKUP); return finish(res); },
+        (err2) => { err2.diag = err1.host + ': ' + err1.diag + ' / ' + err2.host + ': ' + err2.diag; throw err2; });
     });
   };
 })();
@@ -477,7 +508,7 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     if (res.status === 401) return null;  // wrong password
     // Anything else (502/503 while the server is swamped, 5xx) is a
     // connection problem, not a wrong password — let the caller say so.
-    if (!res.ok) { const err = new Error(`POST /auth/login failed: ${res.status}`); err.transient = true; throw err; }
+    if (!res.ok) { const err = new Error(`POST /auth/login failed: ${res.status}`); err.transient = true; err.diag = 'HTTP ' + res.status; throw err; }
     return await res.json();  // {role, name?}
   };
 
@@ -7756,6 +7787,7 @@ function LoginGate({ onLogin }) {
   const [password, setPassword] = React.useState('');
   const [error, setError] = React.useState(false);
   const [netErr, setNetErr] = React.useState(false);
+  const [netDiag, setNetDiag] = React.useState('');
   const [loading, setLoading] = React.useState(false);
 
   async function submit(e) {
@@ -7764,11 +7796,13 @@ function LoginGate({ onLogin }) {
     setLoading(true);
     setError(false);
     setNetErr(false);
+    setNetDiag('');
     try {
       const data = await window.login(password.trim());
       if (data) onLogin(data);
       else setError(true);
-    } catch {
+    } catch (e) {
+      setNetDiag((e && e.diag) || (e && e.message) || '');   // short code so a screenshot shows why
       setNetErr(true);   // timeout / no network / 5xx — not a wrong password
     } finally {
       setLoading(false);
@@ -7791,7 +7825,7 @@ function LoginGate({ onLogin }) {
             padding: '14px 16px', borderRadius: 16, border: error ? '2px solid var(--no)' : '2px solid transparent',
             background: '#FBF7F2', color: 'var(--ink)', outline: 'none' }} />
         {error && <div style={{ fontSize: 13, color: 'var(--no)', fontWeight: 600 }}>{L('Неверный пароль', 'Wrong password')}</div>}
-        {netErr && <div style={{ fontSize: 13, color: 'var(--no)', fontWeight: 600, textAlign: 'center' }}>{L('Нет связи с сервером. Попробуйте ещё раз', 'No connection to the server. Try again')}</div>}
+        {netErr && <div style={{ fontSize: 13, color: 'var(--no)', fontWeight: 600, textAlign: 'center' }}>{L('Нет связи с сервером. Попробуйте ещё раз', 'No connection to the server. Try again')}{netDiag ? <div style={{ fontSize: 11, fontWeight: 400, opacity: 0.7, marginTop: 4, wordBreak: 'break-word' }}>{netDiag}</div> : null}</div>}
         <button type="submit" disabled={loading || !password.trim()} className="bk-press" style={{
           width: '100%', border: 'none', cursor: 'pointer', fontFamily: 'var(--font-display)',
           background: '#B07848', color: '#fff', fontSize: 16, fontWeight: 800,
