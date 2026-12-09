@@ -278,6 +278,12 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     // upsert); other writes just switch the address for the next request,
     // so a write that did reach the server is never sent twice.
     const finish = (res) => {
+      // Only an answer from our own API counts as "the server is reachable", and a
+      // delivered failure report must not clear the problem it reports.
+      if (isApiCall && !url.slice(window.API_BASE.length).startsWith('/client-report')) {
+        window.__bkLastOk = Date.now();
+        if (window.__bkLastNet) { window.__bkLastNet = null; window.dispatchEvent(new CustomEvent('bk-net')); }
+      }
       // Only a *previously valid* session going stale (backend restarted,
       // token expired) should force a re-login. Some data loads fire before
       // any login (e.g. the home screen's initial fetch attempt) and 401
@@ -366,6 +372,14 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
     try {
       const diag = (err && err.diag) || String((err && err.message) || '').slice(0, 80);
       const key = String(path || '').split('?')[0], now = Date.now();
+      // The screen always learns about the failure (so it can say why); only the
+      // stored record is limited to one per minute for the same call.
+      const startedAt = Date.now();
+      Promise.resolve(window.diagnoseNet ? window.diagnoseNet(err) : '').then((v) => {
+        if ((window.__bkLastOk || 0) >= startedAt) return;   // the server answered meanwhile: not a problem any more
+        window.__bkLastNet = { kind: v || 'unreachable', diag, t: Date.now() };
+        window.dispatchEvent(new CustomEvent('bk-net'));
+      }, () => {});
       if (last.k === key && now - last.t < 60000) return;   // same call failing again: one record per minute
       last = { k: key, t: now };
       const rec = {
@@ -7879,6 +7893,18 @@ const NET_MSG = {
                 'The server is busy right now. Wait a minute and try again'],
 };
 
+// Latest network problem for any screen: { kind, diag } or null. Set by the
+// failure recorder, cleared by the next answer from the server.
+function useNetReason() {
+  const [r, setR] = React.useState(() => window.__bkLastNet || null);
+  React.useEffect(() => {
+    const h = () => setR(window.__bkLastNet || null);
+    window.addEventListener('bk-net', h);
+    return () => window.removeEventListener('bk-net', h);
+  }, []);
+  return r;
+}
+
 function LoginGate({ onLogin }) {
   const [password, setPassword] = React.useState('');
   const [error, setError] = React.useState(false);
@@ -7956,6 +7982,7 @@ function App() {
   const [attSelDate, setAttSelDate] = React.useState(todayStr);
   const [attCalOpen, setAttCalOpen] = React.useState(false);
   const [toast, setToast] = React.useState(null);
+  const netReason = useNetReason();
   const [queued, setQueued] = React.useState(() => (window.pendingAttendanceCount ? window.pendingAttendanceCount() : 0));
   React.useEffect(() => {
     const h = (e) => setQueued(e.detail.count);
@@ -8424,7 +8451,10 @@ function App() {
           {loadError ? (
             <div style={{ padding: 40, textAlign: 'center', color: 'var(--no)', fontWeight: 700 }}>
               {L('Не удалось загрузить данные детей', 'Failed to load children data')}<br />
-              <span style={{ fontSize: 12, color: 'var(--ink-faint)', fontWeight: 500 }}>{loadError}</span>
+              {netReason && NET_MSG[netReason.kind]
+                ? <span style={{ fontSize: 13, color: 'var(--ink)', fontWeight: 600, display: 'block', marginTop: 8 }}>{L(NET_MSG[netReason.kind][0], NET_MSG[netReason.kind][1])}</span>
+                : null}
+              <span style={{ fontSize: 12, color: 'var(--ink-faint)', fontWeight: 500 }}>{netReason && netReason.diag ? netReason.diag : loadError}</span>
             </div>
           ) : !childrenReady ? (
             <div style={{ padding: 40, textAlign: 'center', color: 'var(--ink-faint)', fontWeight: 700 }}>
@@ -8440,15 +8470,23 @@ function App() {
       {/* ── unsent attendance marks ── */}
       {queued > 0 && (
         <div style={{ position: 'absolute', bottom: 104, left: '50%', transform: 'translateX(-50%)', zIndex: 39,
-          background: 'var(--no)', color: '#fff', padding: '8px 8px 8px 18px', borderRadius: 999, fontWeight: 800,
-          fontSize: 13, whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 10,
-          boxShadow: '0 4px 16px -4px rgba(0,0,0,0.35)' }}>
-          <span>{L('Не сохранено: ', 'Not saved: ') + queued}</span>
-          <button onClick={() => { window.flushPendingAttendance().catch(() => {}); }} className="bk-press"
-            style={{ border: 'none', cursor: 'pointer', background: 'rgba(255,255,255,0.25)', color: '#fff',
-              fontWeight: 800, fontSize: 13, fontFamily: 'inherit', padding: '6px 14px', borderRadius: 999 }}>
-            {L('Повторить', 'Retry')}
-          </button>
+          display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, width: 'max-content', maxWidth: 'calc(100% - 32px)' }}>
+          {netReason && NET_MSG[netReason.kind] && (
+            <div style={{ background: '#fff', color: 'var(--no)', padding: '8px 14px', borderRadius: 14, fontWeight: 700,
+              fontSize: 12, textAlign: 'center', boxShadow: '0 4px 16px -4px rgba(0,0,0,0.25)' }}>
+              {L(NET_MSG[netReason.kind][0], NET_MSG[netReason.kind][1])}
+            </div>
+          )}
+          <div style={{ background: 'var(--no)', color: '#fff', padding: '8px 8px 8px 18px', borderRadius: 999, fontWeight: 800,
+            fontSize: 13, whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 10,
+            boxShadow: '0 4px 16px -4px rgba(0,0,0,0.35)' }}>
+            <span>{L('Не сохранено: ', 'Not saved: ') + queued}</span>
+            <button onClick={() => { window.flushPendingAttendance().catch(() => {}); }} className="bk-press"
+              style={{ border: 'none', cursor: 'pointer', background: 'rgba(255,255,255,0.25)', color: '#fff',
+                fontWeight: 800, fontSize: 13, fontFamily: 'inherit', padding: '6px 14px', borderRadius: 999 }}>
+              {L('Повторить', 'Retry')}
+            </button>
+          </div>
         </div>
       )}
 
