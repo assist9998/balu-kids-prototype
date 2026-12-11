@@ -923,7 +923,24 @@ window.API_BASE = "https://rmxois1uv0a24xrbi2dfcfac.95.179.188.141.sslip.io";
       try {
         await fn(...entry.args);
         _savePendingWrites(_loadPendingWrites().filter(e => e.id !== entry.id));
-      } catch { /* still unreachable — stays queued, try again next launch */ }
+      } catch (err) {
+        // Network trouble, 401, 5xx: stays queued, try again next launch.
+        // A definite rejection (400/404/409/422) will never succeed on a
+        // retry, e.g. an add whose first attempt did go through but whose
+        // response was lost now gets "already exists" forever (one phone
+        // re-sent the same POST /staff ~250 times, Oct–Dec 2026). Those are
+        // dropped from the queue and kept in a short local log instead.
+        const m = /failed: (\d{3})/.exec((err && err.message) || '');
+        const status = m ? Number(m[1]) : 0;
+        if ([400, 404, 409, 422].includes(status)) {
+          _savePendingWrites(_loadPendingWrites().filter(e => e.id !== entry.id));
+          try {
+            const log = JSON.parse(localStorage.getItem('balu_dropped_writes') || '[]');
+            log.push({ at: new Date().toISOString(), kind: entry.kind, status, queuedId: entry.id });
+            localStorage.setItem('balu_dropped_writes', JSON.stringify(log.slice(-20)));
+          } catch { /* the drop itself must not fail */ }
+        }
+      }
     }
     await _flushAttendance();
   };
